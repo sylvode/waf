@@ -207,7 +207,7 @@ url = "2"
 lz4_flex = "0.14"
 hmac = "0.13"
 time = { version = "0.3", default-features = false, features = ["std"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Prometheus exposition. `prometheus-client` is the Prometheus project's own
 # Rust client; it is picked over the two alternatives for dependency weight,
