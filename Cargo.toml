@@ -137,7 +137,7 @@ base64 = "0.23"
 # change that work without a compile error, for example a scraper that
 # implements `maybe_clone_an_option_into_selectedcontent`. Any version bump must
 # re-run that audit and `xss_detector_worst_case_search` before it merges.
-scraper = "=0.27.0"
+scraper = "=0.29.0"
 # The same html5ever scraper parses with, used directly by the XSS DOM
 # detector's bounded parse (B10 fix round 3): it drives html5ever's tokenizer
 # and tree builder around scraper's tree sink so the parse can be metered and
