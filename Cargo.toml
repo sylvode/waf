@@ -190,7 +190,7 @@ rustls = { version = ">=0.23.47, <0.23.48", default-features = false, features =
 # fit fails the gateway build on `h3::VENDOR_FRAME_BOUND`, on purpose: port the
 # patch or drop it (see `vendor/h3/README.md`) before bumping.
 h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3-quinn = "0.0.12"
 # Test-only (gateway): an HTTP/2 client for the h2c end-to-end tests. Already
 # in Cargo.lock as Pingora's HTTP/2 implementation.
 h2 = "0.4"
