@@ -155,7 +155,7 @@ scraper = "=0.27.0"
 # bump re-applies the change to the new string_cache, re-runs
 # `the_name_table_is_keyed_per_process` and `xss_detector_concurrent_shared_names`,
 # and is reviewed (B10b design, sections 4.1 and 9).
-html5ever = "=0.39.0"
+html5ever = "=0.40.1"
 
 # Phase 4 additions
 argon2 = { version = "0.5", features = ["std"] }
