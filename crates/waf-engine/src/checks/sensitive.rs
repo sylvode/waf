@@ -522,12 +522,13 @@ impl SensitiveCheck {
             if depth == MAX_DECODE_DEPTH || frontier.is_empty() {
                 return None;
             }
-            pending = Vec::new();
+            let mut next = Vec::new();
             for (parent, parent_tier) in &frontier {
                 for (child, child_tier) in decode_children(parent) {
-                    pending.push((child, parent_tier.narrow(child_tier)));
+                    next.push((child, parent_tier.narrow(child_tier)));
                 }
             }
+            pending = next;
         }
         None
     }

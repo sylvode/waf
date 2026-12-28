@@ -119,7 +119,7 @@ impl Inventory {
                 if hits == 0 && violations == 0 {
                     continue;
                 }
-                let (method, route) = entry.key().split_once(' ').unwrap_or(("", entry.key()));
+                let (method, route) = entry.key().split_once(' ').unwrap_or_else(|| ("", entry.key()));
                 let last = entry.last_seen.load(Ordering::Relaxed);
                 out.push(InventoryDelta {
                     host_code: site.key().clone(),
