@@ -27,11 +27,17 @@ updates:
       # this entry when the pin is lifted.
       - dependency-name: "rhai"
         versions: ["1.27.x"]
+      # Breaking semver-major bumps (including 0.x -> 0.y and 0.0.x -> 0.0.y)
+      # require manual code migration and fail CI when opened automatically.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
-      # Patch/minor bumps arrive as one PR per week; majors stay separate so
-      # they get a real review.
+      # Patch/minor bumps arrive as one PR per week; security updates remain in
+      # their dedicated group below.
       cargo-minor-patch:
         applies-to: version-updates
+        patterns:
+          - "*"
         update-types:
           - minor
           - patch
@@ -74,9 +80,14 @@ updates:
     labels:
       - dependencies
       - frontend
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-patch:
         applies-to: version-updates
+        patterns:
+          - "*"
         update-types:
           - minor
           - patch

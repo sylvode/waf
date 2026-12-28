@@ -3029,6 +3029,25 @@ const SHELL_WALK_MAX_DEPTH: usize = 32;
 /// [`RceStructuralDetector`] still inspects the field — the request is not degraded).
 const SHELL_MAX_NESTING_DEPTH: usize = 20;
 
+/// Maximum log2 PEG branching budget for a single shell word (`2^12 = 4,096`
+/// worst-case expansion-grammar alternatives). `brush-parser` 0.4.0 uses an
+/// un-memoized `rust-peg` grammar in `word.rs` (`parse_assignment_word` and
+/// [`shell_word::parse`]), where nested `${…}`, `[…]`, `$((…))`, bare `(…)` and
+/// quoted/commented `$(…)` re-evaluate tails exponentially (`O(2^k)` to
+/// `O(22^k)`) even when [`SHELL_AST_MAX_INPUT_BYTES`] and
+/// [`SHELL_MAX_NESTING_DEPTH`] are satisfied.
+const SHELL_MAX_WORD_BRANCH_BITS: u32 = 12;
+
+/// Maximum log2 token-level PEG branching budget across a view (`2^10 = 1,024`
+/// worst-case token-grammar alternatives, e.g. nested `case` items without `;;`
+/// or unmatched `(` inside `[[ … =~ … ]]`).
+const SHELL_MAX_TOKEN_BRANCH_BITS: u32 = 10;
+
+/// Maximum cumulative PEG parse-work units across all tokens in a view. Bounds
+/// both single-word explosions and multi-word sums (`a[''… ] a[''… ] …`) so one
+/// fuzz or request view finishes in sub-millisecond time.
+const SHELL_MAX_PARSE_WORK_UNITS: u32 = 16_384;
+
 /// Maximum number of per-word command-substitution re-parses in one detector
 /// invocation. Bounds the extra [`shell_word::parse`] work a wide command line can
 /// trigger; beyond it, later words are not sub-parsed for `$(…)` / backtick
@@ -3708,21 +3727,36 @@ impl RceAstDetector {
     /// [`rce_ast_rule`] for whatever fired.
     #[must_use]
     pub fn with_toggles(toggles: &RuleToggles) -> Self {
+        // Disable tilde expansion in `ParserOptions`: `RceAstDetector` never
+        // inspects `WordPiece::TildeExpansion`, and `brush-parser` 0.4.0's
+        // `tilde_expression` (`word.rs:909`/`:911`) calls `.parse::<usize>().unwrap()`
+        // on `~<digits>` directory-stack indices, which aborts libFuzzer before
+        // `catch_unwind` can intercept it while suppressing detection on the rest
+        // of the command (e.g. `echo ~999999999999999999999999/$(id)`).
+        let opts = ParserOptions {
+            tilde_expansion_at_word_start: false,
+            tilde_expansion_after_colon: false,
+            ..ParserOptions::default()
+        };
         Self {
-            opts: ParserOptions::default(),
+            opts,
             toggles: toggles.clone(),
         }
     }
 
-    /// Parse `s` into a shell program, or `None` on a tokenize / parse failure.
-    /// Pure: no execution — an error, or a contained parser panic, simply yields
-    /// no signal. See [`contain_parser_panic`] for why the guard is there.
+    /// Parse `s` into a shell program, or `None` on a tokenize / parse failure
+    /// or pre-PEG complexity decline. Pure: no execution — an error, complexity
+    /// cap decline, or contained parser panic simply yields no signal. See
+    /// [`contain_parser_panic`] and [`tokens_within_parse_budget`].
     fn parse_program(&self, s: &str) -> Option<shell_ast::Program> {
         let opts = &self.opts;
-        contain_parser_panic(|| {
-            let tokens = brush_parser::tokenize_str(s).ok()?;
-            brush_parser::parse_tokens(&tokens, opts).ok()
-        })
+        let tok_opts = opts.tokenizer_options();
+        let tokens = contain_parser_panic(|| brush_parser::uncached_tokenize_str(s, &tok_opts).ok())?;
+        if !tokens_within_parse_budget(&tokens) {
+            waf_common::metrics::record_budget_event(waf_common::metrics::BudgetEvent::Lane2DetectorDegrade);
+            return None;
+        }
+        contain_parser_panic(|| brush_parser::parse_tokens(&tokens, opts).ok())
     }
 }
 
@@ -3925,6 +3959,8 @@ static SEP_EXEC_MARKER: LazyLock<Option<Regex>> = LazyLock::new(|| {
 ///   subshells, `$(( … ))` / `(( … ))` arithmetic, and `<( … )` / `>( … )` process
 ///   substitution (every one opens with a `(`);
 /// - brace groups (`{ … }`) — covers `${ … }` parameter expansion and `{ …; }`;
+/// - brackets (`[` … `]`) — covers `$[ … ]` legacy arithmetic recursion in
+///   `tokenizer.rs` and `a[…]` subscript nesting;
 /// - backtick command substitution (`` ` … ` ``) — paired by toggling.
 ///
 /// Deliberately quote- and escape-agnostic: a conservative *over*-count only causes
@@ -3933,6 +3969,7 @@ static SEP_EXEC_MARKER: LazyLock<Option<Regex>> = LazyLock::new(|| {
 fn max_nesting_depth(s: &str) -> usize {
     let mut paren: usize = 0;
     let mut brace: usize = 0;
+    let mut bracket: usize = 0;
     let mut backtick: usize = 0;
     let mut max_depth: usize = 0;
     for b in s.bytes() {
@@ -3941,15 +3978,218 @@ fn max_nesting_depth(s: &str) -> usize {
             b')' => paren = paren.saturating_sub(1),
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
             b'`' => backtick ^= 1,
             _ => continue,
         }
-        let depth = paren + brace + backtick;
+        let depth = paren + brace + bracket + backtick;
         if depth > max_depth {
             max_depth = depth;
         }
     }
     max_depth
+}
+
+/// Pre-PEG complexity, recursion, and assignment-panic budget over a tokenized
+/// shell view.
+///
+/// `brush-parser` 0.4.0 compiles both `parser/peg.rs` and `word.rs` with an
+/// un-memoized `rust-peg` generator. Several ordered-choice rules re-parse the
+/// remaining input on failure, producing exponential time (`O(2^k)` to `O(22^k)`)
+/// on compact adversarial inputs under [`SHELL_AST_MAX_INPUT_BYTES`] and
+/// [`SHELL_MAX_NESTING_DEPTH`] — the root cause of the `content_security` soak
+/// timeout:
+/// - `peg.rs:302` `case_clause`: `case_item()* case_item_ns()?` doubles per
+///   unterminated `case x in a) …` (`max_nesting_depth == 0`);
+/// - `peg.rs:286` `parenthesized_regex_word` / `peg.rs:114` `arithmetic_command`:
+///   unmatched or space-split `(` operators backtrack across parenthesized spans;
+/// - `peg.rs:673` `assignment_word` calls `word::parse_assignment_word` on every
+///   candidate command word, entering `word.rs` `arithmetic_word_piece` (`[` / `(`
+///   branching), `parameter_expression` (22 ordered branches each re-evaluating
+///   `parameter()`), `double_quote_body_text` (`!dollar_sign_word_piece()`
+///   doubling), and `$((` → `$(` fallback.
+///
+/// In addition, keyword-only compound chains (`if a; then if a; then …`,
+/// `[[ ! ! ! …`) recurse on the Rust call stack without opening `(`/`{`/`[`, and
+/// `word::parse_assignment_word` ignores caller [`ParserOptions`] by passing
+/// `ParserOptions::default()`, leaving `word.rs:909`/`:911`'s `tilde_expression`
+/// `.parse::<usize>().unwrap()` reachable inside `[…]` array subscripts (e.g.
+/// `a[${x:-~999999999999999999999999}]=1`).
+///
+/// Returns `true` iff the token stream fits within [`SHELL_MAX_NESTING_DEPTH`],
+/// [`SHELL_MAX_WORD_BRANCH_BITS`], [`SHELL_MAX_TOKEN_BRANCH_BITS`], and
+/// [`SHELL_MAX_PARSE_WORK_UNITS`] and contains no unparsable subscript tilde index.
+fn tokens_within_parse_budget(tokens: &[brush_parser::Token]) -> bool {
+    let mut recursion_tokens: usize = 0;
+    let mut token_branch_bits: u32 = 0;
+    let mut total_word_work: u32 = 0;
+
+    for token in tokens {
+        match token {
+            brush_parser::Token::Operator(op, _) => {
+                if op == "(" {
+                    recursion_tokens += 1;
+                    token_branch_bits = token_branch_bits.saturating_add(1);
+                    if recursion_tokens > SHELL_MAX_NESTING_DEPTH || token_branch_bits > SHELL_MAX_TOKEN_BRANCH_BITS {
+                        return false;
+                    }
+                }
+            }
+            brush_parser::Token::Word(w, _) => {
+                if matches!(
+                    w.as_str(),
+                    "case"
+                        | "if"
+                        | "elif"
+                        | "else"
+                        | "for"
+                        | "select"
+                        | "while"
+                        | "until"
+                        | "function"
+                        | "coproc"
+                        | "[["
+                        | "!"
+                        | "{"
+                ) {
+                    recursion_tokens += 1;
+                    if recursion_tokens > SHELL_MAX_NESTING_DEPTH {
+                        return false;
+                    }
+                }
+                if w == "case" {
+                    token_branch_bits = token_branch_bits.saturating_add(1);
+                    if token_branch_bits > SHELL_MAX_TOKEN_BRANCH_BITS {
+                        return false;
+                    }
+                }
+                if w.contains('[') && has_unparsable_tilde_index(w) {
+                    return false;
+                }
+                let Some(bits) = word_branch_bits(w) else {
+                    return false;
+                };
+                let word_work = 1_u32 << bits;
+                total_word_work = total_word_work.saturating_add(word_work);
+                if total_word_work > SHELL_MAX_PARSE_WORK_UNITS {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let scaled_work = u64::from(total_word_work) << token_branch_bits;
+    scaled_work <= u64::from(SHELL_MAX_PARSE_WORK_UNITS)
+}
+
+/// Upper-bound log2 PEG branching factor of a single word `w` in `brush-parser`
+/// `word.rs`, or `None` when it exceeds [`SHELL_MAX_WORD_BRANCH_BITS`].
+///
+/// Charges:
+/// - `6` bits per `${` (`parameter_expression` tries up to 22 ordered branches,
+///   doubled inside `"…"` by `double_quote_body_text`'s `!dollar_sign_word_piece()`;
+///   `2 * 22 = 44 <= 2^6`);
+/// - `2` bits per `$((`, `$[`, or `[` (`arithmetic_expansion` vs
+///   `command_substitution`, and `array_element_name` vs `word_piece`, plus `"…"`
+///   doubling);
+/// - `1` bit per bare `(` (covers `subshell_command`, `extglob_pattern`, and
+///   parenthesized `arithmetic_word_piece` fallback) and per `` ` ``;
+/// - `1` bit per plain `$(` whenever `w` also carries a quote (`'`, `"`, `` ` ``),
+///   comment (`#`), or `<<` — the constructs that either double-parse `$(…)` via
+///   `!dollar_sign_word_piece()` or let `tokenizer.rs` and `word.rs` disagree on
+///   closing `)` balance. Pure unquoted `$(…)` without those markers has zero
+///   backtracking in `word.rs`, preserving the depth-20 nesting boundary.
+fn word_branch_bits(w: &str) -> Option<u32> {
+    let bytes = w.as_bytes();
+    let has_quote_comment_or_heredoc =
+        bytes.iter().any(|&b| matches!(b, b'\'' | b'"' | b'`' | b'#')) || w.contains("<<");
+
+    let mut bits: u32 = 0;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let add = match b {
+            // In every `word.rs` context (unquoted, double-quoted, single-quoted,
+            // ANSI-C `$'…'`, backquoted), an unescaped `\` prevents the immediately
+            // following byte from opening an active `$` / `[` / `(` / `` ` `` rule
+            // (e.g. `\$(` is an escaped `$` followed by a bare `(`).
+            b'\\' => {
+                i = i.saturating_add(2);
+                0
+            }
+            b'$' => match (bytes.get(i + 1), bytes.get(i + 2)) {
+                (Some(b'{'), _) => {
+                    i += 2;
+                    6
+                }
+                (Some(b'('), Some(b'(')) => {
+                    i += 3;
+                    2
+                }
+                (Some(b'('), _) => {
+                    i += 2;
+                    u32::from(has_quote_comment_or_heredoc)
+                }
+                (Some(b'['), _) => {
+                    i += 2;
+                    2
+                }
+                _ => {
+                    i += 1;
+                    0
+                }
+            },
+            b'[' => {
+                i += 1;
+                2
+            }
+            b'(' | b'`' => {
+                i += 1;
+                1
+            }
+            _ => {
+                i += 1;
+                0
+            }
+        };
+        bits = bits.saturating_add(add);
+        if bits > SHELL_MAX_WORD_BRANCH_BITS {
+            return None;
+        }
+    }
+    Some(bits)
+}
+
+/// Whether `w` contains a `~[+|-]<digits>` directory-stack index followed by one
+/// of `brush-parser`'s `tilde_terminator` boundaries (`/`, `:`, `;`, `}`, or end
+/// of word) whose digits overflow `usize`.
+///
+/// Used only on words containing `[` to guard `word::parse_assignment_word`,
+/// which hardcodes `ParserOptions::default()` (`tilde_expansion_*: true`) inside
+/// array subscripts (`a[${x:-~999999999999999999999999}]=1`).
+fn has_unparsable_tilde_index(w: &str) -> bool {
+    let bytes = w.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        i += 1;
+        if b != b'~' {
+            continue;
+        }
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let digits_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i > digits_start
+            && matches!(bytes.get(i), None | Some(b'/' | b':' | b';' | b'}'))
+            && w.get(digits_start..i).is_none_or(|d| d.parse::<usize>().is_err())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Cheap single-pass scan for a redirection file descriptor brush-parser cannot
@@ -4410,6 +4650,9 @@ fn classify_word_cmdsubst(value: &str, walk: &mut ShellWalk<'_>) {
         return;
     }
     if !(value.contains("$(") || value.contains('`')) {
+        return;
+    }
+    if word_branch_bits(value).is_none() {
         return;
     }
     walk.word_parses += 1;
@@ -7781,8 +8024,10 @@ mod tests {
         assert_eq!(max_nesting_depth("${${${x}}}"), 3, "parameter expansion brace");
         assert_eq!(max_nesting_depth("{ { { x } } }"), 3, "brace group");
         assert_eq!(max_nesting_depth("<(<(<(x)))"), 3, "process substitution");
+        assert_eq!(max_nesting_depth("$[$[$[x]]]"), 3, "legacy arithmetic bracket");
         // Arithmetic `$((` opens two parens per level.
         assert_eq!(max_nesting_depth("$(( 1 + 2 ))"), 2, "arithmetic doubles paren");
+        assert_eq!(max_nesting_depth("[[ -f /etc/passwd ]]"), 2, "extended test brackets");
         // A single backtick pair toggles between 0 and 1.
         assert_eq!(max_nesting_depth("echo `id`"), 1, "backtick pair");
         assert_eq!(max_nesting_depth("plain text no delims"), 0, "no delimiters");
@@ -7792,10 +8037,16 @@ mod tests {
     fn max_nesting_depth_resets_after_close_and_mixes_forms() {
         // Closed-then-reopened: depth returns to the shallow reopened level, not the sum.
         assert_eq!(max_nesting_depth("$($(x)) $($(y))"), 2, "reopen resets, not cumulative");
-        // Mixed paren + brace + backtick are summed while concurrently open.
+        // Mixed paren + brace + bracket + backtick are summed while concurrently open.
         assert_eq!(max_nesting_depth("$( ${ `x` } )"), 3, "mixed forms sum");
+        assert_eq!(
+            max_nesting_depth("$( ${ $[ `x` ] } )"),
+            4,
+            "mixed forms with bracket sum"
+        );
         // Unbalanced closers floor at zero (never underflow / wrap).
         assert_eq!(max_nesting_depth(")))abc"), 0, "leading closers floor at zero");
+        assert_eq!(max_nesting_depth("]]]abc"), 0, "leading bracket closers floor at zero");
     }
 
     #[test]
@@ -8161,6 +8412,250 @@ mod tests {
                 }
                 None => assert!(got.is_none(), "RCE-AST row {input:?} expected no hit, got {got:?}"),
             }
+        }
+    }
+
+    // ── P0: shell-AST exponential PEG backtracking & tilde-index soak guards ──
+
+    fn build_nested_double_quoted_cmdsubst(depth: usize) -> String {
+        let mut s = String::from("id");
+        for _ in 0..depth {
+            s = format!("\"a $({s})\"");
+        }
+        format!("1 | echo {s}")
+    }
+
+    fn build_nested_split_arith_cmdsubst(depth: usize) -> String {
+        let mut s = String::from("1");
+        for _ in 0..depth {
+            s = format!("$(({s}) )");
+        }
+        format!("1 | echo {s}")
+    }
+
+    /// Regression test for the `content_security` libFuzzer soak timeout (`> 25s`
+    /// per input): `brush-parser` 0.4.0's un-memoized `rust-peg` grammars in
+    /// `parser/peg.rs` and `word.rs` exhibit exponential backtracking (`O(2^k)` to
+    /// `O(22^k)`) on compact inputs well within [`SHELL_AST_MAX_INPUT_BYTES`] and
+    /// [`SHELL_MAX_NESTING_DEPTH`]. Every family below hangs an unguarded
+    /// `brush_parser::parse_tokens` / `shell_word::parse` call for tens of seconds
+    /// to hours; the pre-PEG complexity budget must decline all of them in a few
+    /// milliseconds total.
+    #[test]
+    fn rce_ast_exponential_peg_backtracking_shapes_decline_within_budget() {
+        let array_concat = format!(
+            "1 | a=({})",
+            std::iter::repeat_n("\"$(id)\"", 15).collect::<Vec<_>>().join(" ")
+        );
+        let payloads = [
+            // 1. `peg.rs:302` `case_clause`: `case_item()* case_item_ns()?` O(2^k)
+            //    with `max_nesting_depth == 0`.
+            format!("1 | {}", "case x in a) ".repeat(40)),
+            // 2. `word.rs:738` `arithmetic_word_piece` via `parse_assignment_word`:
+            //    `a[''a[''…` O(2^k) at depth <= 20 (`k = 18` -> 2^18, `k = 40` caught
+            //    by both `max_nesting_depth` and `word_branch_bits`).
+            format!("1 | {}", "a[''".repeat(18)),
+            format!("1 | {}", "a[''".repeat(40)),
+            // 3. `word.rs:738` parenthesized `arithmetic_word_piece` inside `a[…]`:
+            //    1 `[` + 18 `(` (depth 19 <= 20), O(2^18).
+            format!("1 | a[{}", "(''".repeat(18)),
+            // 4. Multi-word bracket reset: closing `]` in separate words resets
+            //    `max_nesting_depth` while each word spends `2^12` PEG work.
+            format!("1 | {}", "a[''a[''a[''a[''a[''a['' ]]]]]] ".repeat(8)),
+            // 5. `word.rs:931` `parameter_expression` (22 ordered branches each
+            //    re-evaluating `parameter()`): O(22^k) at depth 16 <= 20.
+            format!("1 | {}0{}", "${a[".repeat(8), "]!}".repeat(8)),
+            // 6. `word.rs:852` `double_quote_body_text` `!dollar_sign_word_piece()`
+            //    doubling on nested `"a $(…)"` at depth 16 <= 20.
+            build_nested_double_quoted_cmdsubst(16),
+            // 7. `word.rs:1090` `$((…)` failing contiguous `"))"` and falling back
+            //    to `command_substitution` + `subshell_command`: O(2^k) at depth 16.
+            build_nested_split_arith_cmdsubst(8),
+            // 8. Tokenizer-vs-`word.rs` delimiter differentials inside `$(…)`:
+            //    here-doc single quote, `#` comment with `$(`, and `#` comment with `\$(`.
+            format!("1 | $(<<E\n'{}\nE\n)", "(".repeat(18)),
+            format!("1 | $( # {}\n)", "$(".repeat(19)),
+            format!("1 | $( # {}\n)", r"\$(".repeat(18)),
+            // 9. `peg.rs:658` synthesized `all_as_word` array assignment (`a=(…)`).
+            array_concat,
+            // 10. `peg.rs:286` `parenthesized_regex_word`: `[[ a =~ (((…` O(2^k).
+            format!("1 | [[ a =~ {}", "(".repeat(18)),
+        ];
+
+        let started = std::time::Instant::now();
+        for payload in &payloads {
+            assert!(
+                payload.len() <= SHELL_AST_MAX_INPUT_BYTES,
+                "payload exceeds byte cap ({} bytes): {payload:?}",
+                payload.len()
+            );
+            assert!(
+                shell_ast_prefilter(payload),
+                "payload must pass prefilter to exercise the guard: {payload:?}"
+            );
+            assert!(
+                rce_ast_fire(payload).is_none(),
+                "exponential PEG shape must decline without firing: {payload:?}"
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "adversarial PEG batch took {elapsed:?} (must stay sub-second)"
+        );
+    }
+
+    /// Keyword-only compound chains (`if a; then …`, `[[ ! ! …`) and legacy `$[…]`
+    /// arithmetic nesting recurse on the Rust call stack in `brush-parser` without
+    /// opening `(` or `{`. Both must be declined before overflowing the worker stack.
+    #[test]
+    fn rce_ast_keyword_and_legacy_arith_recursion_declines_without_stack_overflow() {
+        let payloads = [
+            format!("1 | {}", "$[".repeat(500)),
+            format!("1 | {}", "if a; then ".repeat(160)),
+            format!("1 | [[ {}", "! ".repeat(500)),
+        ];
+        for payload in &payloads {
+            assert!(payload.len() <= SHELL_AST_MAX_INPUT_BYTES);
+            assert!(shell_ast_prefilter(payload));
+            assert!(
+                rce_ast_fire(payload).is_none(),
+                "deep recursion payload must decline cleanly: {payload:?}"
+            );
+        }
+    }
+
+    /// `brush-parser` 0.4.0 `word.rs:909`/`:911` (`tilde_expression`) unwraps
+    /// `n.parse::<usize>().unwrap()` on `~[+|-]<digits>`. Under libFuzzer any panic
+    /// aborts before `catch_unwind`. Disabling tilde expansion in `ParserOptions`
+    /// lets commands carrying an oversized `~<digits>` prefix still parse and fire
+    /// on real command substitutions, while `has_unparsable_tilde_index` declines
+    /// the array-subscript path where `word::parse_assignment_word` hardcodes
+    /// `ParserOptions::default()`.
+    #[test]
+    fn rce_ast_oversized_tilde_dirstack_index_does_not_panic_and_preserves_detection() {
+        for (payload, expected_key) in [
+            ("echo ~999999999999999999999999/$(id)", "rce_ast.cmd_subst"),
+            ("echo ~+999999999999999999999999/$(id)", "rce_ast.cmd_subst"),
+            ("echo ~-999999999999999999999999/$(id)", "rce_ast.cmd_subst"),
+            ("x=~999999999999999999999999/$(id)", "rce_ast.cmd_subst"),
+            // Counterexample sensitivity control: a valid tilde index (`~0`) inside
+            // an array subscript is NOT declined and still detects `$(id)`.
+            ("1 | a[${x:-~0}]=$(id)", "rce_ast.cmd_subst"),
+        ] {
+            let f = rce_ast_fire(payload)
+                .unwrap_or_else(|| panic!("{payload:?} must parse without panic and fire {expected_key}"));
+            assert_eq!(f.rule_key, expected_key, "payload {payload:?}");
+        }
+
+        // Subscript tilde indices overflowing `usize` would otherwise panic inside
+        // `word::parse_assignment_word` (`ParserOptions::default()`); must decline
+        // pre-parse without panicking.
+        for subscript_overflow in [
+            "1 | a[${x:-~999999999999999999999999}]=1",
+            "1 | a[${x:-~+999999999999999999999999/foo}]=$(id)",
+            "1 | a[${x:-~-999999999999999999999999}]=1",
+        ] {
+            assert!(has_unparsable_tilde_index(subscript_overflow));
+            assert!(
+                rce_ast_fire(subscript_overflow).is_none(),
+                "{subscript_overflow:?} must decline before parse_assignment_word panic"
+            );
+        }
+    }
+
+    /// End-to-end check matching `fuzz/fuzz_targets/content_security.rs` (frozen
+    /// Lane 1 & Lane 2 clocks, shared per-request `ContentInspectionState`, both
+    /// `Header` and `Body` scopes): adversarial PEG inputs stay bounded while
+    /// genuine multi-token / multi-expansion RCE payloads still produce findings.
+    #[test]
+    fn content_security_subsystem_evaluates_adversarial_shell_views_within_fuzz_budget() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use bytes::Bytes;
+        use waf_common::content_security_config::ContentSecurityConfig;
+        use waf_common::{HostConfig, RequestCtx};
+
+        use crate::checks::content_security::budget::Budget;
+        use crate::checks::content_security::{
+            ContentSecuritySubsystem, EnforcementMode, Lane2Clock, RuntimeContentSecurityConfig,
+        };
+
+        let cfg = ContentSecurityConfig {
+            enabled: true,
+            enforcement_mode: "log_only".to_string(),
+            hpp: true,
+            ..ContentSecurityConfig::default()
+        };
+        let mut runtime = RuntimeContentSecurityConfig::compile(&cfg).expect("lane 2 config compiles");
+        runtime.enabled = true;
+        runtime.enforcement_mode = EnforcementMode::LogOnly;
+        let frozen = Instant::now();
+        runtime.lane2_clock = Lane2Clock::from_fn(move || frozen);
+        runtime.lane1_clock = Lane2Clock::from_fn(move || frozen);
+        let subsystem = ContentSecuritySubsystem::with_config(runtime);
+
+        let eval = |body: &str| {
+            let mut headers = HashMap::new();
+            headers.insert("content-type".to_string(), "text/plain".to_string());
+            headers.insert("user-agent".to_string(), body.to_string());
+            let req = RequestCtx {
+                req_id: "soak-regression".to_string(),
+                client_ip: "127.0.0.1".parse().expect("valid ip"),
+                client_port: 0,
+                method: "POST".to_string(),
+                host: "fuzz.invalid".to_string(),
+                port: 80,
+                path: "/fuzz".to_string(),
+                query: String::new(),
+                headers,
+                content_length: body.len() as u64,
+                body_preview: Bytes::copy_from_slice(body.as_bytes()),
+                is_tls: false,
+                host_config: Arc::new(HostConfig::default()),
+                geo: None,
+            };
+            let mut state = ContentInspectionState::new(Budget::default());
+            let h = subsystem.evaluate_scoped(&req, InspectionScope::Header, &mut state);
+            let b = subsystem.evaluate_scoped(&req, InspectionScope::Body, &mut state);
+            (h, b)
+        };
+
+        // Warm lazy statics first.
+        let _ = eval("bash -c id");
+
+        let adversarial = [
+            format!("1 | {}", "case x in a) ".repeat(60)),
+            format!("1 | {}", "a[''".repeat(60)),
+            format!("1 | {}0{}", "${a[".repeat(10), "]!}".repeat(10)),
+            build_nested_double_quoted_cmdsubst(18),
+            build_nested_split_arith_cmdsubst(9),
+            format!("1 | [[ a =~ {}", "(".repeat(20)),
+            "1 | a[${x:-~999999999999999999999999}]=1".to_string(),
+        ];
+
+        let started = Instant::now();
+        for body in &adversarial {
+            let _ = std::hint::black_box(eval(body));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "full ContentSecuritySubsystem evaluation of adversarial batch took {elapsed:?}"
+        );
+
+        // Sensitivity proof: complex but legitimate RCE AST payloads (two indirect
+        // expansions in one word, tilde overflow + cmd_subst, pipeline injection)
+        // still fire `RceAstDetector` within the budget.
+        for (attack, expected_key) in [
+            ("c${!a}a${!b}t /etc/passwd", "rce_ast.sensitive_read"),
+            ("echo ~999999999999999999999999/$(id)", "rce_ast.cmd_subst"),
+            ("1|echo pwned", "rce_ast.cmd_chain_injection"),
+        ] {
+            let f = rce_ast_fire(attack).unwrap_or_else(|| panic!("{attack:?} must still fire {expected_key}"));
+            assert_eq!(f.rule_key, expected_key);
         }
     }
 }
