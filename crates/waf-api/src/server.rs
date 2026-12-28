@@ -178,7 +178,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/api-security/{host_code}/versions",
             get(crate::api_security::list_versions),
         )
-        .route("/api/api-security/{host_code}/specs", get(crate::api_security::list_specs))
+        .route(
+            "/api/api-security/{host_code}/specs",
+            get(crate::api_security::list_specs),
+        )
         .route(
             "/api/api-security/{host_code}/specs/{id}",
             get(crate::api_security::get_spec),
@@ -193,7 +196,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/tuning/suggestions/{id}", get(crate::tuning::get_suggestion))
         // Semantic policy tuning (B05): reads.
         .route("/api/semantic-policy", get(crate::semantic_policy::get_policy))
-        .route("/api/semantic-policy/versions", get(crate::semantic_policy::list_versions))
+        .route(
+            "/api/semantic-policy/versions",
+            get(crate::semantic_policy::list_versions),
+        )
         .route("/api/semantic-policy/hits", get(crate::semantic_policy::list_hits))
         .route("/api/semantic-policy/summary", get(crate::semantic_policy::hit_summary))
         .route("/api/status", get(get_status))
@@ -216,7 +222,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/cluster/leader", get(crate::cluster::cluster_leader))
         .route("/api/cluster/quotas", get(crate::rate_limits::cluster_quota_status))
         .route("/api/cluster/policy", get(crate::cluster_policy::policy_status))
-        .route("/api/cluster/policy/outbox", get(crate::cluster_policy::list_policy_outbox))
+        .route(
+            "/api/cluster/policy/outbox",
+            get(crate::cluster_policy::list_policy_outbox),
+        )
         .route(
             "/api/cluster/policy/{kind}/rollback-preview",
             get(crate::cluster_policy::rollback_policy_preview),
@@ -307,7 +316,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // Validate and evaluate a rule against a sample request; stores nothing.
         .route("/api/custom-rules/dry-run", post(dry_run_custom_rule))
         .route("/api/custom-rules/convert-to-rhai", post(convert_custom_rule_to_rhai))
-        .route("/api/custom-rules/{id}", put(update_custom_rule).delete(delete_custom_rule))
+        .route(
+            "/api/custom-rules/{id}",
+            put(update_custom_rule).delete(delete_custom_rule),
+        )
         .route("/api/custom-rules/{id}/rollback", post(rollback_custom_rule))
         // Bot detection patterns — reads are admin-only too, deliberately: the
         // list is a detection signature set plus every whitelist that lets a
@@ -366,10 +378,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         // redacted, a channel row exposes the alerting topology (webhook
         // endpoints, Telegram chat IDs, SMTP relays and recipients), which is
         // reconnaissance material for anyone planning to evade or flood alerts.
-        .route(
-            "/api/notifications",
-            get(list_notifications).post(create_notification),
-        )
+        .route("/api/notifications", get(list_notifications).post(create_notification))
         .route("/api/notifications/log", get(notification_log))
         .route(
             "/api/notifications/log/{id}/replay",
@@ -385,10 +394,7 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/plugins",
             post(upload_plugin).layer(DefaultBodyLimit::max(WASM_UPLOAD_MAX + 1024 * 1024)),
         )
-        .route(
-            "/api/plugins/{id}",
-            put(update_plugin).delete(delete_plugin),
-        )
+        .route("/api/plugins/{id}", put(update_plugin).delete(delete_plugin))
         .route("/api/plugins/{id}/enable", post(enable_plugin))
         .route("/api/plugins/{id}/disable", post(disable_plugin))
         // Tunnels
@@ -438,7 +444,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/api/rule-packs/fetch", post(crate::rule_packs::fetch_rule_pack))
         .route("/api/rule-packs/reload", post(crate::rule_packs::reload_rule_pack))
         .route("/api/rule-packs/rollback", post(crate::rule_packs::rollback_rule_pack))
-        .route("/api/rule-packs/canary/promote", post(crate::rule_packs::promote_canary))
+        .route(
+            "/api/rule-packs/canary/promote",
+            post(crate::rule_packs::promote_canary),
+        )
         .route("/api/rule-packs/canary/abort", post(crate::rule_packs::abort_canary))
         .route(
             "/api/rule-packs/sources",
@@ -452,7 +461,10 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/rule-packs/{digest}/approve",
             post(crate::rule_packs::approve_rule_pack),
         )
-        .route("/api/rule-packs/{digest}/canary", post(crate::rule_packs::canary_rule_pack))
+        .route(
+            "/api/rule-packs/{digest}/canary",
+            post(crate::rule_packs::canary_rule_pack),
+        )
         // Cluster management
         .route("/api/cluster/token", post(generate_join_token))
         .route("/api/cluster/nodes/remove", post(remove_cluster_node))
@@ -495,10 +507,22 @@ fn protected_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/api-security/{host_code}/specs/validate",
             post(crate::api_security::validate_spec).layer(DefaultBodyLimit::max(API_SPEC_UPLOAD_MAX)),
         )
-        .route("/api/api-security/{host_code}/activate", post(crate::api_security::activate))
-        .route("/api/api-security/{host_code}/modes", post(crate::api_security::set_modes))
-        .route("/api/api-security/{host_code}/enforce", post(crate::api_security::enforce))
-        .route("/api/api-security/{host_code}/rollback", post(crate::api_security::rollback))
+        .route(
+            "/api/api-security/{host_code}/activate",
+            post(crate::api_security::activate),
+        )
+        .route(
+            "/api/api-security/{host_code}/modes",
+            post(crate::api_security::set_modes),
+        )
+        .route(
+            "/api/api-security/{host_code}/enforce",
+            post(crate::api_security::enforce),
+        )
+        .route(
+            "/api/api-security/{host_code}/rollback",
+            post(crate::api_security::rollback),
+        )
         // Assisted tuning (C06): run, decide, and label events.
         .route("/api/tuning/generate", post(crate::tuning::generate_now))
         .route("/api/tuning/suggestions/{id}/apply", post(crate::tuning::apply))
