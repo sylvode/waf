@@ -55,6 +55,7 @@ pub enum UrlValidationError {
 #[cfg_attr(
     not(test),
     deprecated(
+        since = "0.2.31",
         note = "production code must use validate_public_url_with_ips and pin resolved IPs via reqwest resolve_to_addrs to close the DNS-rebinding TOCTOU window; retained for tests only"
     )
 )]
