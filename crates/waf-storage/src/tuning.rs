@@ -663,8 +663,16 @@ impl CohortMetrics {
     fn from_row(row: &CohortAggregateRow) -> Self {
         let decided = row.applied_count + row.dismissed_count + row.reverted_count;
         let ever_applied = row.applied_count + row.reverted_count;
-        let adoption_rate = (decided > 0).then(|| ever_applied as f64 / decided as f64);
-        let revert_rate = (ever_applied > 0).then(|| row.reverted_count as f64 / ever_applied as f64);
+        let adoption_rate = if decided > 0 {
+            Some(ever_applied as f64 / decided as f64)
+        } else {
+            None
+        };
+        let revert_rate = if ever_applied > 0 {
+            Some(row.reverted_count as f64 / ever_applied as f64)
+        } else {
+            None
+        };
         Self {
             total: row.total,
             open: row.open_count,
